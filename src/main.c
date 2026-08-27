@@ -10,8 +10,8 @@
 #include <systemd/sd-bus.h>
 
 #define DEFAULT_THRESHOLD_CPU 10.0
-#define DEFAULT_THRESHOLD_GPU 10.0
-#define DEFAULT_POLL_SECS     2
+#define DEFAULT_THRESHOLD_GPU 20.0
+#define DEFAULT_POLL_SECS     5
 
 static volatile sig_atomic_t g_running = 1;
 
