@@ -2,7 +2,7 @@ CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -pedantic -std=c11
 LDFLAGS ?=
 
-LIBS    := -lvulkan -lsystemd -lm
+LIBS    := -lsystemd
 
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin

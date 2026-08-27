@@ -7,12 +7,11 @@
 #include <signal.h>
 #include <errno.h>
 
-#include <vulkan/vulkan.h>
 #include <systemd/sd-bus.h>
 
-#define DEFAULT_THRESHOLD    10.0
-#define DEFAULT_POLL_SECS    2
-#define MAX_GPUS             16
+#define DEFAULT_THRESHOLD_CPU 10.0
+#define DEFAULT_THRESHOLD_GPU 10.0
+#define DEFAULT_POLL_SECS     2
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -65,122 +64,32 @@ static double cpu_read_usage(void)
     return 100.0 * (1.0 - (double)di / (double)dt);
 }
 
-/* ── Vulkan VRAM monitoring ─────────────────────────────────────────── */
+/* ── GPU VRAM monitoring via sysfs ──────────────────────────────────── */
 
-struct gpu_info {
-    VkPhysicalDevice phys;
-    char             name[256];
-    uint64_t         used;
-    uint64_t         budget;
-};
-
-static VkInstance g_instance = VK_NULL_HANDLE;
-
-static int vulkan_init(void)
+static uint64_t read_sysfs_u64(const char *path)
 {
-    VkApplicationInfo app = {
-        .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName   = "inhibit-standby",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName        = "none",
-        .engineVersion      = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion         = VK_API_VERSION_1_1
-    };
-
-    const char *ext = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
-
-    VkInstanceCreateInfo ci = {
-        .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo        = &app,
-        .enabledExtensionCount   = 1,
-        .ppEnabledExtensionNames = &ext
-    };
-
-    return vkCreateInstance(&ci, NULL, &g_instance) == VK_SUCCESS ? 0 : -1;
-}
-
-static void vulkan_cleanup(void)
-{
-    if (g_instance != VK_NULL_HANDLE) {
-        vkDestroyInstance(g_instance, NULL);
-        g_instance = VK_NULL_HANDLE;
-    }
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    uint64_t v = 0;
+    fscanf(fp, "%lu", &v);
+    fclose(fp);
+    return v;
 }
 
 static int gpu_query_usage(double *out_pct)
 {
     *out_pct = 0.0;
-    if (g_instance == VK_NULL_HANDLE) return -1;
 
-    VkPhysicalDevice devices[MAX_GPUS];
-    uint32_t count = MAX_GPUS;
-    if (vkEnumeratePhysicalDevices(g_instance, &count, devices) != VK_SUCCESS || count == 0)
-        return -1;
+    uint64_t used  = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_used");
+    uint64_t total = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_total");
 
-    struct gpu_info gpus[MAX_GPUS];
-    int n_gpus = 0;
+    if (total == 0) return -1;
 
-    for (uint32_t i = 0; i < count && n_gpus < MAX_GPUS; i++) {
-        uint32_t ext_count = 0;
-        vkEnumerateDeviceExtensionProperties(devices[i], NULL, &ext_count, NULL);
-        if (ext_count == 0) continue;
-
-        VkExtensionProperties *exts = malloc(ext_count * sizeof(*exts));
-        if (!exts) continue;
-        vkEnumerateDeviceExtensionProperties(devices[i], NULL, &ext_count, exts);
-
-        int has_budget = 0;
-        for (uint32_t j = 0; j < ext_count; j++) {
-            if (strcmp(exts[j].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
-                has_budget = 1;
-                break;
-            }
-        }
-        free(exts);
-        if (!has_budget) continue;
-
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
-        };
-        VkPhysicalDeviceMemoryProperties2 mem2 = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
-            .pNext = &budget
-        };
-        vkGetPhysicalDeviceMemoryProperties2(devices[i], &mem2);
-
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(devices[i], &props);
-
-        struct gpu_info *g = &gpus[n_gpus];
-        g->phys = devices[i];
-        snprintf(g->name, sizeof(g->name), "%s", props.deviceName);
-        g->used   = 0;
-        g->budget = 0;
-
-        for (uint32_t h = 0; h < mem2.memoryProperties.memoryHeapCount; h++) {
-            if (budget.heapBudget[h] > 0) {
-                g->used   += budget.heapUsage[h];
-                g->budget += budget.heapBudget[h];
-            }
-        }
-        n_gpus++;
-    }
-
-    if (n_gpus == 0) return -1;
-
-    double max_pct = 0.0;
-    for (int i = 0; i < n_gpus; i++) {
-        if (gpus[i].budget == 0) continue;
-        double pct = 100.0 * (double)gpus[i].used / (double)gpus[i].budget;
-        fprintf(stderr, "[gpu] %s: %.1f%% VRAM used (%lu / %lu MiB)\n",
-                gpus[i].name, pct,
-                (unsigned long)(gpus[i].used / (1024 * 1024)),
-                (unsigned long)(gpus[i].budget / (1024 * 1024)));
-        if (pct > max_pct)
-            max_pct = pct;
-    }
-
-    *out_pct = max_pct;
+    *out_pct = 100.0 * (double)used / (double)total;
+    fprintf(stderr, "[gpu] VRAM: %.1f%% used (%lu / %lu MiB)\n",
+            *out_pct,
+            (unsigned long)(used / (1024 * 1024)),
+            (unsigned long)(total / (1024 * 1024)));
     return 0;
 }
 
@@ -254,20 +163,30 @@ static void usage(const char *prog)
     fprintf(stderr,
         "Usage: %s [options]\n"
         "\n"
-        "  -t, --threshold PERCENT   CPU/GPU threshold (default: %.0f)\n"
-        "  -p, --poll SECONDS        poll interval (default: %d)\n"
-        "  -h, --help                show this help\n",
-        prog, DEFAULT_THRESHOLD, DEFAULT_POLL_SECS);
+        "  -tc, --threshold-cpu PERCENT   CPU threshold (default: %.0f)\n"
+        "  -tg, --threshold-gpu PERCENT   GPU VRAM threshold (default: %.0f)\n"
+        "  -t,  --threshold PERCENT       shorthand: sets both CPU and GPU\n"
+        "  -p,  --poll SECONDS            poll interval (default: %d)\n"
+        "  -h,  --help                    show this help\n",
+        prog, DEFAULT_THRESHOLD_CPU, DEFAULT_THRESHOLD_GPU, DEFAULT_POLL_SECS);
 }
 
 int main(int argc, char *argv[])
 {
-    double threshold = DEFAULT_THRESHOLD;
-    int    poll_secs = DEFAULT_POLL_SECS;
+    double threshold_cpu = DEFAULT_THRESHOLD_CPU;
+    double threshold_gpu = DEFAULT_THRESHOLD_GPU;
+    int    poll_secs     = DEFAULT_POLL_SECS;
 
     for (int i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--threshold") == 0) && i + 1 < argc)
-            threshold = atof(argv[++i]);
+        if ((strcmp(argv[i], "-tc") == 0 || strcmp(argv[i], "--threshold-cpu") == 0) && i + 1 < argc)
+            threshold_cpu = atof(argv[++i]);
+        else if ((strcmp(argv[i], "-tg") == 0 || strcmp(argv[i], "--threshold-gpu") == 0) && i + 1 < argc)
+            threshold_gpu = atof(argv[++i]);
+        else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--threshold") == 0) && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            threshold_cpu = v;
+            threshold_gpu = v;
+        }
         else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--poll") == 0) && i + 1 < argc)
             poll_secs = atoi(argv[++i]);
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -280,13 +199,11 @@ int main(int argc, char *argv[])
         }
     }
 
-    fprintf(stderr, "[config] threshold=%.1f%% poll=%ds\n", threshold, poll_secs);
+    fprintf(stderr, "[config] cpu_threshold=%.1f%% gpu_threshold=%.1f%% poll=%ds\n",
+            threshold_cpu, threshold_gpu, poll_secs);
 
     signal(SIGINT,  sighandler);
     signal(SIGTERM, sighandler);
-
-    if (vulkan_init() < 0)
-        fprintf(stderr, "[vulkan] init failed, GPU monitoring disabled\n");
 
     if (systemd_inhibit_init() < 0)
         fprintf(stderr, "[systemd] bus open failed, standby inhibition disabled\n");
@@ -297,18 +214,17 @@ int main(int argc, char *argv[])
         double cpu = cpu_read_usage();
         double gpu = -1.0;
 
-        if (g_instance != VK_NULL_HANDLE)
-            gpu_query_usage(&gpu);
+        gpu_query_usage(&gpu);
 
-        fprintf(stderr, "[poll] cpu=%.1f%%", cpu);
+        fprintf(stderr, "[poll] cpu=%.1f%% (threshold %.1f%%)", cpu, threshold_cpu);
         if (gpu >= 0.0)
-            fprintf(stderr, " gpu=%.1f%%", gpu);
-        fprintf(stderr, " threshold=%.1f%%\n", threshold);
+            fprintf(stderr, " gpu=%.1f%% (threshold %.1f%%)", gpu, threshold_gpu);
+        fprintf(stderr, "\n");
 
         int exceed = 0;
-        if (cpu >= 0.0 && cpu >= threshold)
+        if (cpu >= 0.0 && cpu >= threshold_cpu)
             exceed = 1;
-        if (gpu >= 0.0 && gpu >= threshold)
+        if (gpu >= 0.0 && gpu >= threshold_gpu)
             exceed = 1;
 
         if (exceed)
@@ -322,7 +238,6 @@ int main(int argc, char *argv[])
 
     do_uninhibit();
     systemd_inhibit_done();
-    vulkan_cleanup();
 
     fprintf(stderr, "[main] exited\n");
     return 0;
