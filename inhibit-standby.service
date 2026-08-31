@@ -1,6 +1,5 @@
 [Unit]
 Description=Prevent standby when CPU/GPU usage exceeds threshold
-After=graphical.target
 
 [Service]
 Type=simple
