@@ -40,9 +40,10 @@ inhibit-standby [Optionen]
 
 Optionen:
   -tc, --threshold-cpu PROZENT   CPU-Schwelle (Standard: 10)
-  -tg, --threshold-gpu PROZENT   GPU-VRAM-Schwelle (Standard: 10)
+  -tg, --threshold-gpu PROZENT   GPU-VRAM-Schwelle (Standard: 20)
   -t,  --threshold PROZENT       Kurzform: setzt beide Schwellen
-  -p,  --poll SEKUNDEN           Intervall zwischen den Messungen (Standard: 2)
+  -p,  --poll SEKUNDEN           Intervall zwischen den Messungen (Standard: 5)
+  -H,  --hold SEKUNDEN           Nachlaufzeit der Sperre nach Lastende (Standard: 60)
   -h,  --help                    Hilfe anzeigen
 ```
 
@@ -55,7 +56,7 @@ inhibit-standby -tc 20.0 -tg 80.0 -p 5
 # Beide Schwellen auf 30 %
 inhibit-standby -t 30.0
 
-# Defaults (CPU 10 %, GPU 10 %, 2 s)
+# Defaults (CPU 10 %, GPU 20 %, alle 5 s, 60 s Nachlauf)
 inhibit-standby
 ```
 
@@ -85,7 +86,14 @@ ExecStart=/usr/local/bin/inhibit-standby -tc 20.0 -tg 80.0 -p 5
 | GPU VRAM | sysfs (`/sys/class/drm/card*/device/mem_info_vram_*`) |
 | Standby-Sperre | D-Bus an `org.freedesktop.login1.Manager.Inhibit` |
 
-Solange die CPU- oder GPU-Auslastung über ihrem jeweiligen Schwellwert liegt, wird ein systemd-Inhibitor gehalten, der den System-Sleep blockiert. Fällt die Auslastung unter den Schwellwert, wird der Inhibitor freigegeben.
+Solange die CPU- oder GPU-Auslastung über ihrem jeweiligen Schwellwert liegt, wird ein systemd-Inhibitor gehalten, der den System-Sleep blockiert. Liegt die Auslastung für die Dauer der Nachlaufzeit (`--hold`) durchgehend darunter, wird der Inhibitor freigegeben.
+
+Hinweise:
+
+- Die CPU-Auslastung ist der Durchschnitt über alle Kerne. Ein voll ausgelasteter Thread entspricht bei 16 Threads nur etwa 6 %.
+- Gemessen wird der belegte VRAM, nicht die Rechenlast der GPU. Bei mehreren Grafikkarten zählt die mit dem größten VRAM.
+- Die VRAM-Werte stellt der `amdgpu`-Treiber bereit. Fehlen sie (z. B. beim proprietären NVIDIA-Treiber), wird nur die CPU überwacht.
+- Ob die Sperre aktiv ist, zeigt `systemd-inhibit --list`.
 
 ## Projektstruktur
 

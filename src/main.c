@@ -3,15 +3,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <glob.h>
 #include <signal.h>
 #include <errno.h>
+#include <time.h>
 
 #include <systemd/sd-bus.h>
 
 #define DEFAULT_THRESHOLD_CPU 10.0
 #define DEFAULT_THRESHOLD_GPU 20.0
 #define DEFAULT_POLL_SECS     5
+#define DEFAULT_HOLD_SECS     60
+#define MAX_SECS              86400
+
+#ifndef DRM_CLASS_DIR
+#define DRM_CLASS_DIR "/sys/class/drm"
+#endif
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -40,7 +50,8 @@ static int cpu_read_stat(struct cpu_stat *out)
     }
     fclose(fp);
 
-    unsigned long long user, nice, system, idle2, iowait, irq, softirq, steal;
+    unsigned long long user = 0, nice = 0, system = 0, idle2 = 0;
+    unsigned long long iowait = 0, irq = 0, softirq = 0, steal = 0;
     if (sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
                &user, &nice, &system, &idle2, &iowait, &irq, &softirq, &steal) < 4)
         return -1;
@@ -50,79 +61,98 @@ static int cpu_read_stat(struct cpu_stat *out)
     return 0;
 }
 
-static double cpu_read_usage(void)
+/* Average usage since the previous call, or -1.0 if unavailable. */
+static double cpu_usage_since(struct cpu_stat *prev, int *have_prev)
 {
-    struct cpu_stat s1, s2;
+    struct cpu_stat now;
 
-    if (cpu_read_stat(&s1) < 0) return -1.0;
-    usleep(200000);
-    if (cpu_read_stat(&s2) < 0) return -1.0;
+    if (cpu_read_stat(&now) < 0) {
+        *have_prev = 0;
+        return -1.0;
+    }
 
-    uint64_t dt = s2.total - s1.total;
-    uint64_t di = s2.idle  - s1.idle;
-    if (dt == 0) return 0.0;
-    return 100.0 * (1.0 - (double)di / (double)dt);
+    double usage = -1.0;
+    if (*have_prev && now.total > prev->total) {
+        /* iowait may decrease, so the idle delta can be negative */
+        uint64_t di = now.idle > prev->idle ? now.idle - prev->idle : 0;
+        uint64_t dt = now.total - prev->total;
+        usage = di < dt ? 100.0 * (1.0 - (double)di / (double)dt) : 0.0;
+    }
+
+    *prev = now;
+    *have_prev = 1;
+    return usage;
 }
 
 /* ── GPU VRAM monitoring via sysfs ──────────────────────────────────── */
 
-static uint64_t read_sysfs_u64(const char *path)
+static int read_sysfs_u64(const char *dir, const char *name, uint64_t *out)
 {
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/device/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+
     FILE *fp = fopen(path, "r");
-    if (!fp) return 0;
-    uint64_t v = 0;
-    fscanf(fp, "%lu", &v);
+    if (!fp) return -1;
+    int ok = fscanf(fp, "%" SCNu64, out) == 1;
     fclose(fp);
-    return v;
+    return ok ? 0 : -1;
 }
 
-static int gpu_query_usage(double *out_pct)
+/* Usage of the card with the most VRAM, or -1.0 if there is none. Smaller
+ * cards are ignored: an iGPU's small VRAM carve-out is often nearly full
+ * even when the system is idle. */
+static double gpu_vram_usage(void)
 {
-    *out_pct = 0.0;
+    glob_t g;
+    if (glob(DRM_CLASS_DIR "/card[0-9]*", 0, NULL, &g) != 0)
+        return -1.0;
 
-    uint64_t used  = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_used");
-    uint64_t total = read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_total");
+    uint64_t best_total = 0;
+    double   best_pct   = -1.0;
 
-    if (total == 0) return -1;
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+        uint64_t used, total;
+        if (read_sysfs_u64(g.gl_pathv[i], "mem_info_vram_used", &used) < 0 ||
+            read_sysfs_u64(g.gl_pathv[i], "mem_info_vram_total", &total) < 0 ||
+            total == 0)
+            continue;
 
-    *out_pct = 100.0 * (double)used / (double)total;
-    fprintf(stderr, "[gpu] VRAM: %.1f%% used (%lu / %lu MiB)\n",
-            *out_pct,
-            (unsigned long)(used / (1024 * 1024)),
-            (unsigned long)(total / (1024 * 1024)));
-    return 0;
+        double pct = 100.0 * (double)used / (double)total;
+        if (total > best_total || (total == best_total && pct > best_pct)) {
+            best_total = total;
+            best_pct   = pct;
+        }
+    }
+
+    globfree(&g);
+    return best_pct;
 }
 
 /* ── systemd inhibitor ──────────────────────────────────────────────── */
 
-static sd_bus *g_bus = NULL;
-
-static int systemd_inhibit_init(void)
-{
-    return sd_bus_open_system(&g_bus);
-}
-
-static void systemd_inhibit_done(void)
-{
-    if (g_bus) {
-        sd_bus_unref(g_bus);
-        g_bus = NULL;
-    }
-}
-
 static int g_inhibit_fd = -1;
 
+/* The lock lives as long as the fd, independent of the bus connection. So
+ * connect only when needed; a bus that is down is simply retried next poll. */
 static int do_inhibit(void)
 {
     if (g_inhibit_fd >= 0)
         return 0;
-    if (!g_bus) return -1;
 
+    sd_bus *bus = NULL;
     sd_bus_message *msg = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
+    int fd = -1;
 
-    int r = sd_bus_call_method(
-        g_bus,
+    int r = sd_bus_open_system(&bus);
+    if (r < 0) {
+        fprintf(stderr, "[systemd] bus open failed: %s\n", strerror(-r));
+        return -1;
+    }
+
+    r = sd_bus_call_method(
+        bus,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
@@ -131,20 +161,25 @@ static int do_inhibit(void)
         "ssss",
         "sleep", "inhibit-standby",
         "CPU/GPU above threshold", "block");
-
-    if (r < 0) {
-        fprintf(stderr, "[systemd] Inhibit failed: %s\n", err.message);
-        sd_bus_error_free(&err);
-        sd_bus_message_unref(msg);
-        return -1;
+    if (r >= 0)
+        r = sd_bus_message_read(msg, "h", &fd);
+    if (r >= 0) {
+        /* fd belongs to msg and is closed with it, so keep a duplicate */
+        g_inhibit_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (g_inhibit_fd < 0)
+            r = -errno;
     }
 
-    sd_bus_message_read(msg, "h", &g_inhibit_fd);
-    sd_bus_message_unref(msg);
-    sd_bus_error_free(&err);
+    if (r < 0)
+        fprintf(stderr, "[systemd] Inhibit failed: %s\n",
+                err.message ? err.message : strerror(-r));
+    else
+        fprintf(stderr, "[systemd] Standby inhibited (fd=%d)\n", g_inhibit_fd);
 
-    fprintf(stderr, "[systemd] Standby inhibited (fd=%d)\n", g_inhibit_fd);
-    return 0;
+    sd_bus_error_free(&err);
+    sd_bus_message_unref(msg);
+    sd_bus_flush_close_unref(bus);
+    return r < 0 ? -1 : 0;
 }
 
 static void do_uninhibit(void)
@@ -167,8 +202,40 @@ static void usage(const char *prog)
         "  -tg, --threshold-gpu PERCENT   GPU VRAM threshold (default: %.0f)\n"
         "  -t,  --threshold PERCENT       shorthand: sets both CPU and GPU\n"
         "  -p,  --poll SECONDS            poll interval (default: %d)\n"
+        "  -H,  --hold SECONDS            keep inhibiting this long after load drops (default: %d)\n"
         "  -h,  --help                    show this help\n",
-        prog, DEFAULT_THRESHOLD_CPU, DEFAULT_THRESHOLD_GPU, DEFAULT_POLL_SECS);
+        prog, DEFAULT_THRESHOLD_CPU, DEFAULT_THRESHOLD_GPU, DEFAULT_POLL_SECS,
+        DEFAULT_HOLD_SECS);
+}
+
+static int parse_percent(const char *s, double *out)
+{
+    char *end;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !(v >= 0.0 && v <= 100.0)) return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_secs(const char *s, long min, int *out)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < min || v > MAX_SECS) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int is_opt(const char *arg, const char *shrt, const char *lng)
+{
+    return strcmp(arg, shrt) == 0 || strcmp(arg, lng) == 0;
+}
+
+static double now_secs(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 int main(int argc, char *argv[])
@@ -176,68 +243,92 @@ int main(int argc, char *argv[])
     double threshold_cpu = DEFAULT_THRESHOLD_CPU;
     double threshold_gpu = DEFAULT_THRESHOLD_GPU;
     int    poll_secs     = DEFAULT_POLL_SECS;
+    int    hold_secs     = DEFAULT_HOLD_SECS;
 
     for (int i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "-tc") == 0 || strcmp(argv[i], "--threshold-cpu") == 0) && i + 1 < argc)
-            threshold_cpu = atof(argv[++i]);
-        else if ((strcmp(argv[i], "-tg") == 0 || strcmp(argv[i], "--threshold-gpu") == 0) && i + 1 < argc)
-            threshold_gpu = atof(argv[++i]);
-        else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--threshold") == 0) && i + 1 < argc) {
-            double v = atof(argv[++i]);
-            threshold_cpu = v;
-            threshold_gpu = v;
-        }
-        else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--poll") == 0) && i + 1 < argc)
-            poll_secs = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+        const char *opt = argv[i];
+
+        if (is_opt(opt, "-h", "--help")) {
             usage(argv[0]);
             return 0;
-        } else {
-            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+        }
+
+        int is_cpu  = is_opt(opt, "-tc", "--threshold-cpu");
+        int is_gpu  = is_opt(opt, "-tg", "--threshold-gpu");
+        int is_both = is_opt(opt, "-t",  "--threshold");
+        int is_poll = is_opt(opt, "-p",  "--poll");
+        int is_hold = is_opt(opt, "-H",  "--hold");
+
+        if (!is_cpu && !is_gpu && !is_both && !is_poll && !is_hold) {
+            fprintf(stderr, "Unknown option: %s\n", opt);
             usage(argv[0]);
+            return 1;
+        }
+        if (i + 1 >= argc) {
+            fprintf(stderr, "Missing value for %s\n", opt);
+            return 1;
+        }
+
+        const char *val = argv[++i];
+        int r = 0;
+        if (is_cpu || is_both) r |= parse_percent(val, &threshold_cpu);
+        if (is_gpu || is_both) r |= parse_percent(val, &threshold_gpu);
+        if (is_poll)           r |= parse_secs(val, 1, &poll_secs);
+        if (is_hold)           r |= parse_secs(val, 0, &hold_secs);
+        if (r != 0) {
+            fprintf(stderr, "Invalid value for %s: %s\n", opt, val);
             return 1;
         }
     }
 
-    fprintf(stderr, "[config] cpu_threshold=%.1f%% gpu_threshold=%.1f%% poll=%ds\n",
-            threshold_cpu, threshold_gpu, poll_secs);
+    fprintf(stderr, "[config] cpu_threshold=%.1f%% gpu_threshold=%.1f%% poll=%ds hold=%ds\n",
+            threshold_cpu, threshold_gpu, poll_secs, hold_secs);
 
     signal(SIGINT,  sighandler);
     signal(SIGTERM, sighandler);
 
-    if (systemd_inhibit_init() < 0)
-        fprintf(stderr, "[systemd] bus open failed, standby inhibition disabled\n");
+    if (gpu_vram_usage() < 0.0)
+        fprintf(stderr, "[gpu] no card with VRAM info found, monitoring CPU only\n");
 
     fprintf(stderr, "[main] monitoring started (Ctrl+C to stop)\n");
 
+    struct cpu_stat cpu_prev;
+    int have_prev = 0;
+    double last_exceed = 0.0;
+
+    cpu_usage_since(&cpu_prev, &have_prev);
+
     while (g_running) {
-        double cpu = cpu_read_usage();
-        double gpu = -1.0;
+        /* Wait first: CPU usage is the average over the poll interval. */
+        for (int i = 0; i < poll_secs && g_running; i++)
+            sleep(1);
+        if (!g_running)
+            break;
 
-        gpu_query_usage(&gpu);
+        double cpu = cpu_usage_since(&cpu_prev, &have_prev);
+        double gpu = gpu_vram_usage();
 
-        fprintf(stderr, "[poll] cpu=%.1f%% (threshold %.1f%%)", cpu, threshold_cpu);
+        fprintf(stderr, "[poll]");
+        if (cpu >= 0.0)
+            fprintf(stderr, " cpu=%.1f%% (threshold %.1f%%)", cpu, threshold_cpu);
+        else
+            fprintf(stderr, " cpu=n/a");
         if (gpu >= 0.0)
             fprintf(stderr, " gpu=%.1f%% (threshold %.1f%%)", gpu, threshold_gpu);
         fprintf(stderr, "\n");
 
-        int exceed = 0;
-        if (cpu >= 0.0 && cpu >= threshold_cpu)
-            exceed = 1;
-        if (gpu >= 0.0 && gpu >= threshold_gpu)
-            exceed = 1;
+        int exceed = (cpu >= 0.0 && cpu >= threshold_cpu) ||
+                     (gpu >= 0.0 && gpu >= threshold_gpu);
 
-        if (exceed)
+        if (exceed) {
+            last_exceed = now_secs();
             do_inhibit();
-        else
+        } else if (now_secs() - last_exceed >= hold_secs) {
             do_uninhibit();
-
-        for (int i = 0; i < poll_secs && g_running; i++)
-            sleep(1);
+        }
     }
 
     do_uninhibit();
-    systemd_inhibit_done();
 
     fprintf(stderr, "[main] exited\n");
     return 0;
